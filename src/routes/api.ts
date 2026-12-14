@@ -18,11 +18,13 @@ import {
   sha256Text,
 } from "../services/qr";
 import { relayerService } from "../services/relayer";
+import { verifyIssuerMlDsa65Signature } from "../services/signer";
 import { checkArweaveAvailability } from "../services/storageMonitor";
 import {
   AuthenticatedRequest,
   generateApiKey,
   getSupabaseAdmin,
+  hasScope,
   refundCoins,
   requireOrgOrBridgeAuth,
   spendCoins,
@@ -271,6 +273,7 @@ router.post(
 
       const chainRes = await relayerService.registerOrganizationOnChain({
         orgId,
+        orgAdminUserId: userId,
         orgName,
         orgType,
         metadataHash,
@@ -326,6 +329,10 @@ router.post(
       });
       return;
     }
+    if (!hasScope(req, "issue")) {
+      res.status(403).json({ error: "API key lacks 'issue' permission" });
+      return;
+    }
 
     const admin = getSupabaseAdmin();
     const documentName = String(req.body?.documentName || "").trim();
@@ -336,8 +343,12 @@ router.post(
     const trackingId =
       String(req.body?.certificateCode || req.body?.trackingId || "").trim() ||
       generateTrackingId();
-    const storageTier = normalizeStorageTier(req.body?.storageTier);
+    if (!hasScope(req, "issue")) {
+      res.status(403).json({ error: "API key lacks 'issue' permission" });
+      return;
+    }
     const skipBilling = Boolean(req.isTrustedBridge && req.body?.skipBilling);
+    const storageTier = normalizeStorageTier(req.body?.storageTier);
     const unitCost = tierPriceCoins(storageTier);
 
     if (!documentName) {
@@ -388,7 +399,9 @@ router.post(
       const previousDocId = String(req.body?.previousDocId || "").trim() || undefined;
       const externalSignature = String(req.body?.signature || "").trim() || undefined;
       const externalKeyLabel = String(req.body?.keyId || "").trim() || undefined;
-      const externalPqcSigHex = String(req.body?.pqcSignatureHex || "").trim() || undefined;
+      const externalPqcSigB64 =
+        String(req.body?.pqcSignatureB64 || req.body?.pqcSignatureHex || "").trim() ||
+        undefined;
 
       let arweaveId: string | null = null;
       let arweaveUrl: string | null = null;
@@ -411,6 +424,7 @@ router.post(
       const chainRes = await relayerService.anchorDocumentOnChain({
         docId: trackingId,
         orgId: org.id,
+        actorUserId: req.callerUserId || org.user_id,
         merkleRoot: merkleRootHex,
         fileHash,
         contentHash,
@@ -421,7 +435,7 @@ router.post(
         previousDocId,
         externalSignature,
         externalKeyLabel,
-        externalPqcSigHex,
+        externalPqcSigB64,
       });
 
       const verifyUrl = buildVerifyUrl(trackingId);
@@ -441,23 +455,28 @@ router.post(
           ipfs_cid: arweaveId,
           ipfs_url: arweaveUrl,
           extracted_data: {
-            recipient_name: recipientName || null,
             certificate_code: trackingId,
-            issued_by: issuedBy,
-            completed_by: completedBy,
             storage_tier: storageTier,
             verify_url: verifyUrl,
             totalChunks: tree.totalChunks,
             totalTokens: tree.totalTokens,
             sampleLeaf0: tree.leaves[0] || null,
             sampleProof0: sampleProof,
-            keyId: chainRes.keyId || null,
+            keyId: chainRes.keyIdLabel || null,
             signerAddress: chainRes.signerAddress || null,
             pqcSignatureHash: chainRes.pqcSignatureHash || null,
             previousDocId: previousDocId || null,
             ardrive_error: ardriveError || null,
           },
-          status: "authentic",
+          status: chainRes.anchored ? "anchored" : "pending",
+          document_state: chainRes.anchored ? "blockchain_anchored" : "submitted",
+          issuer_user_id: req.callerUserId || org.user_id,
+          issuer_key_id: chainRes.keyIdLabel || "",
+          issuer_ecdsa_address: chainRes.signerAddress || "",
+          issuer_signature: chainRes.ecdsaSignature || "",
+          pqc_algorithm: chainRes.pqcAlgorithm || "",
+          pqc_signature_b64: chainRes.pqcSignatureB64 || "",
+          pqc_signature_hash: chainRes.pqcSignatureHash || "",
           issuer_name: org.org_name,
           verified_by: issuedBy,
           tracking_id: trackingId,
@@ -545,8 +564,12 @@ router.post(
       return;
     }
 
-    const storageTier = normalizeStorageTier(req.body?.storageTier);
+    if (!hasScope(req, "issue")) {
+      res.status(403).json({ error: "API key lacks 'issue' permission" });
+      return;
+    }
     const callbackUrl = String(req.body?.callbackUrl || "").trim() || undefined;
+    const storageTier = normalizeStorageTier(req.body?.storageTier);
     const skipBilling = Boolean(req.isTrustedBridge && req.body?.skipBilling);
 
     let items: BulkCertificateInput[] = [];
@@ -685,6 +708,7 @@ router.post(
       const chainRes = await relayerService.recordProcessStepOnChain({
         docId: doc.tracking_id || doc.id,
         orgId: doc.org_id || org.id,
+        actorUserId: req.callerUserId || org.user_id,
         stage,
         actorName,
         actorRole,
@@ -692,7 +716,7 @@ router.post(
         notes,
         externalSignature: String(req.body?.signature || "").trim() || undefined,
         externalKeyLabel: String(req.body?.keyId || "").trim() || undefined,
-        externalPqcSigHex: String(req.body?.pqcSignatureHex || "").trim() || undefined,
+        externalPqcSigB64: String(req.body?.pqcSignatureB64 || "").trim() || undefined,
       });
 
       const stepNote = [
@@ -751,6 +775,10 @@ router.post(
       res.status(403).json({ error: "Verified organization required" });
       return;
     }
+    if (!hasScope(req, "revoke")) {
+      res.status(403).json({ error: "API key lacks 'revoke' permission" });
+      return;
+    }
 
     const identifier = String(req.params.trackingId || "").trim();
     const reason = String(req.body?.reason || "Revoked by issuer").trim();
@@ -767,15 +795,15 @@ router.post(
         return;
       }
 
-      const chainRes = await relayerService.revokeDocumentOnChain(
-        doc.tracking_id || doc.id,
+      const chainRes = await relayerService.revokeDocumentOnChain({
+        docId: doc.tracking_id || doc.id,
+        orgId: doc.org_id || org.id,
+        actorUserId: req.callerUserId || org.user_id,
         reason,
-        doc.org_id || org.id,
-        String(req.body?.signature || "").trim() || undefined,
-        String(req.body?.keyId || "").trim() || undefined,
-        undefined,
-        String(req.body?.pqcSignatureHex || "").trim() || undefined
-      );
+        externalSignature: String(req.body?.signature || "").trim() || undefined,
+        externalKeyLabel: String(req.body?.keyId || "").trim() || undefined,
+        externalPqcSigB64: String(req.body?.pqcSignatureB64 || "").trim() || undefined,
+      });
 
       await admin
         .from("verified_documents")
@@ -821,6 +849,10 @@ router.post(
       res.status(403).json({ error: "Verified organization required" });
       return;
     }
+    if (!hasScope(req, "approve")) {
+      res.status(403).json({ error: "API key lacks 'approve' permission" });
+      return;
+    }
     const identifier = String(req.params.trackingId || "").trim();
     try {
       const admin = getSupabaseAdmin();
@@ -833,18 +865,31 @@ router.post(
         res.status(403).json({ error: "Document belongs to another organization" });
         return;
       }
+      const approverUserId = String(req.body?.approverUserId || req.callerUserId || "").trim();
+      if (!approverUserId || approverUserId === doc.issuer_user_id) {
+        res.status(403).json({ error: "Issuer cannot approve their own document; distinct approver required" });
+        return;
+      }
 
       const chainRes = await relayerService.approveDocumentOnChain({
         docId: doc.tracking_id || doc.id,
         orgId: doc.org_id || org.id,
+        approverUserId,
         externalSignature: String(req.body?.signature || "").trim() || undefined,
         externalKeyLabel: String(req.body?.keyId || "").trim() || undefined,
-        externalPqcSigHex: String(req.body?.pqcSignatureHex || "").trim() || undefined,
+        externalPqcSigB64: String(req.body?.pqcSignatureB64 || "").trim() || undefined,
       });
 
       await admin
         .from("verified_documents")
-        .update({ status: "authentic", anchor_status: "anchored", last_updated: new Date().toISOString() })
+        .update({
+          status: "anchored",
+          document_state: "approved",
+          approver_user_id: approverUserId,
+          approver_key_id: chainRes.keyIdLabel || "",
+          anchor_status: "anchored",
+          last_updated: new Date().toISOString(),
+        })
         .eq("id", doc.id);
 
       res.json({ success: true, documentId: doc.id, blockchain: chainRes });
@@ -866,8 +911,13 @@ router.post(
       res.status(403).json({ error: "Verified organization required" });
       return;
     }
+    if (!hasScope(req, "keys")) {
+      res.status(403).json({ error: "API key lacks 'keys' management permission" });
+      return;
+    }
     const keyLabel = String(req.body?.keyLabel || "").trim();
     const ecdsaSigner = String(req.body?.ecdsaSigner || "").trim();
+    const targetUserId = String(req.body?.targetUserId || req.callerUserId || org.user_id).trim();
     if (!keyLabel || !ecdsaSigner) {
       res.status(400).json({ error: "keyLabel and ecdsaSigner are required" });
       return;
@@ -875,6 +925,8 @@ router.post(
     try {
       const chainRes = await relayerService.registerIssuerKeyOnChain({
         orgId: org.id,
+        adminUserId: req.callerUserId || org.user_id,
+        targetUserId,
         keyLabel,
         ecdsaSigner,
         pqcPublicKeyHash: String(req.body?.pqcPublicKeyHash || "").trim() || undefined,
@@ -901,10 +953,15 @@ router.post(
       res.status(403).json({ error: "Verified organization required" });
       return;
     }
+    if (!hasScope(req, "keys")) {
+      res.status(403).json({ error: "API key lacks 'keys' management permission" });
+      return;
+    }
     const keyLabel = String(req.params.keyLabel || "").trim();
     try {
       const chainRes = await relayerService.revokeIssuerKeyOnChain({
         orgId: org.id,
+        adminUserId: req.callerUserId || org.user_id,
         keyLabel,
         orgAdminSignature: String(req.body?.orgAdminSignature || "").trim() || undefined,
       });
@@ -959,7 +1016,140 @@ router.get("/api/v1/storage/check/:arweaveId", async (req: Request, res: Respons
   res.status(result.available ? 200 : 404).json({ success: result.available, ...result });
 });
 
-// 9. Public Verification & On-Chain Cross-Check
+// 9. Privacy-Safe Multi-Signal Public Verification (NEVER trusts DB status alone)
+async function buildPublicVerificationResult(doc: any, providedHash?: string) {
+  const admin = getSupabaseAdmin();
+  const identifier = doc?.tracking_id || doc?.id || "";
+  const onchain = await relayerService.verifyOnChain(identifier);
+
+  let org: any = null;
+  if (doc?.org_id) {
+    const { data: orgRow } = await admin
+      .from("trust_organizations")
+      .select("id, org_name, org_type, domain, registration_number, status, onchain_profile_tx, onchain_explorer_url")
+      .eq("id", doc.org_id)
+      .maybeSingle();
+    org = orgRow;
+  }
+
+  const { data: stepRows } = doc?.id
+    ? await admin
+        .from("trust_verification_steps")
+        .select("step_order, step_name, status, tx_hash, updated_at")
+        .eq("document_id", doc.id)
+        .order("step_order", { ascending: true })
+    : { data: [] };
+
+  // Independent Signal 1: File Hash Integrity (true only if caller provided a file/hash that matches BOTH DB and on-chain)
+  let integrityVerified: boolean | null = null;
+  if (providedHash) {
+    const cleanProvided = providedHash.replace(/^0x/i, "").toLowerCase();
+    const dbHashMatches = Boolean(doc?.file_hash && doc.file_hash.replace(/^0x/i, "").toLowerCase() === cleanProvided);
+    const chainHashMatches = onchain.exists && onchain.fileHash
+      ? onchain.fileHash.replace(/^0x/i, "").toLowerCase() === cleanProvided
+      : false;
+    integrityVerified = onchain.exists ? dbHashMatches && chainHashMatches : false;
+  }
+
+  // Independent Signal 2: Real ML-DSA-65 PQC + on-chain key authorization
+  let issuerVerified = false;
+  if (doc?.pqc_signature_b64 && doc?.issuer_key_id && onchain.exists) {
+    const canonicalMsg = `growhaz:v2:anchor:${onchain.docIdHash}:${onchain.orgIdHash}:${onchain.merkleRoot}:${onchain.fileHash}:${onchain.contentHash}`;
+    const pqcOk = await verifyIssuerMlDsa65Signature({
+      canonicalMessage: canonicalMsg,
+      signatureB64: doc.pqc_signature_b64,
+      keyIdLabel: doc.issuer_key_id,
+    });
+    issuerVerified = Boolean(pqcOk && onchain.issuerKeyActive);
+  }
+
+  // Independent Signal 3: Organization verified both in DB & on Arbitrum One
+  const organizationVerified = Boolean(org?.status === "verified" && onchain.exists && onchain.orgActive);
+
+  // Independent Signal 4: Live Arbitrum One state (revoked & superseded override any matching hash)
+  const isRevoked = Boolean(onchain.revoked || doc?.status === "revoked");
+  const isSuperseded = Boolean(onchain.superseded || doc?.document_state === "superseded");
+  const isPendingApproval = Boolean(onchain.status === "PENDING_APPROVAL" || doc?.document_state === "pending_approval");
+  const documentActive = Boolean(onchain.exists && onchain.status === "ACTIVE" && !isRevoked && !isSuperseded);
+
+  let verdict: "verified" | "revoked" | "superseded" | "pending_approval" | "tampered" | "inconclusive" | "verification_failed" =
+    "inconclusive";
+
+  if (isRevoked) {
+    verdict = "revoked";
+  } else if (isSuperseded) {
+    verdict = "superseded";
+  } else if (isPendingApproval) {
+    verdict = "pending_approval";
+  } else if (integrityVerified === false) {
+    verdict = "tampered";
+  } else if (!onchain.configured || !onchain.reachable || !onchain.exists) {
+    verdict = "inconclusive";
+  } else if (documentActive && issuerVerified && organizationVerified) {
+    verdict = "verified";
+  } else {
+    verdict = "verification_failed";
+  }
+
+  return {
+    success: true,
+    verdict,
+    checks: {
+      integrityVerified,
+      issuerVerified,
+      organizationVerified,
+      documentActive,
+      revoked: isRevoked,
+      superseded: isSuperseded,
+    },
+    // Minimal privacy-safe DTO: zero PII, zero extracted_data text, zero storage_path, zero internal notes
+    document: doc
+      ? {
+          id: doc.id,
+          trackingId: doc.tracking_id,
+          documentName: doc.document_name,
+          documentType: doc.document_type,
+          version: doc.version || 1,
+          merkleRoot: doc.merkle_root,
+          fileHash: doc.file_hash,
+          contentHash: doc.content_hash,
+          arweaveUrl: doc.ipfs_url && String(doc.ipfs_url).includes("arweave") ? doc.ipfs_url : null,
+          chainTxHash: doc.chain_tx_hash,
+          chainBlockNumber: doc.chain_block_number,
+          chainNetwork: doc.chain_network,
+          chainExplorerUrl: doc.chain_explorer_url,
+          anchoredAt: doc.anchored_at,
+          revokedAt: doc.revoked_at || null,
+          pqcAlgorithm: doc.pqc_algorithm || null,
+          issuerKeyId: doc.issuer_key_id || null,
+        }
+      : null,
+    organization: org
+      ? {
+          id: org.id,
+          orgName: org.org_name,
+          orgType: org.org_type,
+          domain: org.domain,
+          registrationNumber: org.registration_number,
+          status: org.status,
+          onchainProfileTx: org.onchain_profile_tx,
+          onchainExplorerUrl: org.onchain_explorer_url,
+        }
+      : null,
+    steps: stepRows || [],
+    onchain: {
+      configured: onchain.configured,
+      reachable: onchain.reachable,
+      exists: onchain.exists,
+      status: onchain.status,
+      currentStage: onchain.currentStage,
+      version: onchain.version,
+      supersededByDocId: onchain.supersededByDocId,
+      anchoredAt: onchain.anchoredAt,
+    },
+  };
+}
+
 router.get("/api/v1/verify/:identifier", async (req: Request, res: Response) => {
   try {
     const identifier = String(req.params.identifier || "").trim();
@@ -969,57 +1159,25 @@ router.get("/api/v1/verify/:identifier", async (req: Request, res: Response) => 
     }
 
     const doc = await findDocumentByIdentifier(identifier);
-    const onchain = await relayerService.verifyOnChain(
-      doc?.tracking_id || identifier
-    );
-
-    if (!doc && !onchain.exists) {
-      res.status(404).json({ error: "No matching document found on ledger or chain" });
+    if (!doc) {
+      res.status(404).json({ error: "No matching document found in verification ledger" });
       return;
     }
 
+    const result = await buildPublicVerificationResult(doc);
     const admin = getSupabaseAdmin();
-    let org = null;
-    let steps: unknown[] = [];
-
-    if (doc) {
-      if (doc.org_id) {
-        const { data: orgRow } = await admin
-          .from("trust_organizations")
-          .select(
-            "id, org_name, org_type, domain, registration_number, status, onchain_profile_tx, onchain_profile_block, onchain_explorer_url, relayer_address, created_at"
-          )
-          .eq("id", doc.org_id)
-          .maybeSingle();
-        org = orgRow;
-      }
-
-      const { data: stepRows } = await admin
-        .from("trust_verification_steps")
-        .select("*")
-        .eq("document_id", doc.id)
-        .order("step_order", { ascending: true });
-      steps = stepRows || [];
-
-      await admin.from("verification_logs").insert({
-        user_id: doc.user_id,
-        document_name: doc.document_name,
-        file_hash: doc.file_hash,
-        content_hash: doc.content_hash,
-        file_hash_match: true,
-        content_hash_match: true,
-        status: doc.status === "revoked" ? "revoked" : "authentic",
-        matched_document_id: doc.id,
-      });
-    }
-
-    res.json({
-      success: true,
-      document: doc,
-      organization: org,
-      steps,
-      onchain,
+    await admin.from("verification_logs").insert({
+      user_id: doc.user_id,
+      document_name: doc.document_name,
+      file_hash: doc.file_hash,
+      content_hash: doc.content_hash,
+      file_hash_match: false,
+      content_hash_match: true,
+      status: result.verdict,
+      matched_document_id: doc.id,
     });
+
+    res.json(result);
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : "Verification lookup failed",
@@ -1047,27 +1205,20 @@ router.post(
         ? await findDocumentByIdentifier(trackingId)
         : await findDocumentByIdentifier(computedHash);
 
-      const onchain = await relayerService.verifyOnChain(
-        doc?.tracking_id || trackingId || computedHash
-      );
+      if (!doc) {
+        res.status(404).json({
+          success: false,
+          verdict: "verification_failed",
+          computedHash: computedHash || null,
+          error: "Document not found",
+        });
+        return;
+      }
 
-      const dbMatch = Boolean(
-        doc && computedHash && doc.file_hash?.toLowerCase() === computedHash
-      );
-      const chainMatch = Boolean(
-        onchain.exists &&
-          computedHash &&
-          onchain.fileHash?.toLowerCase() === computedHash
-      );
-
+      const result = await buildPublicVerificationResult(doc, computedHash || undefined);
       res.json({
-        success: true,
+        ...result,
         computedHash: computedHash || null,
-        matched: Boolean(doc || onchain.exists),
-        hashVerified: computedHash ? dbMatch || chainMatch : null,
-        revoked: Boolean(doc?.status === "revoked" || onchain.revoked),
-        document: doc,
-        onchain,
       });
     } catch (err) {
       res.status(500).json({

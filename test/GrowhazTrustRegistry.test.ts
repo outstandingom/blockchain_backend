@@ -13,10 +13,10 @@ import {
 import {
   EIP712_TYPES,
   getEip712Domain,
-  ROLE_ALL_OPS,
   ROLE_APPROVER,
   ROLE_ISSUER,
   ROLE_OPERATOR,
+  ROLE_OPS_WITHOUT_APPROVER,
   ROLE_REVOKER,
 } from "../src/services/signer";
 
@@ -114,7 +114,7 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
         .registerOrganization(orgB, sha256TextHex("XYZ Corp"), orgAdminB.address, false)
     ).wait();
 
-    // Register scoped keys for Org A
+    // Register scoped keys for Org A with explicit actorIdentityHash
     await (
       await registry
         .connect(orgAdminA)
@@ -122,6 +122,7 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
           keyIssuerA,
           orgA,
           issuerA.address,
+          sha256TextHex("actor-issuer-a"),
           sha256TextHex("pqc-issuer-a"),
           1,
           ROLE_ISSUER,
@@ -135,6 +136,7 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
           keyApproverA,
           orgA,
           approverA.address,
+          sha256TextHex("actor-approver-a"),
           sha256TextHex("pqc-approver-a"),
           1,
           ROLE_APPROVER,
@@ -148,6 +150,7 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
           keyRevokerA,
           orgA,
           revokerA.address,
+          sha256TextHex("actor-revoker-a"),
           sha256TextHex("pqc-revoker-a"),
           1,
           ROLE_REVOKER,
@@ -161,6 +164,7 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
           keyOperatorA,
           orgA,
           operatorA.address,
+          sha256TextHex("actor-operator-a"),
           sha256TextHex("pqc-operator-a"),
           1,
           ROLE_OPERATOR,
@@ -176,9 +180,10 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
           keyIssuerB,
           orgB,
           issuerB.address,
+          sha256TextHex("actor-issuer-b"),
           sha256TextHex("pqc-issuer-b"),
           1,
-          ROLE_ALL_OPS,
+          ROLE_OPS_WITHOUT_APPROVER,
           0
         )
     ).wait();
@@ -643,5 +648,146 @@ describe("GrowhazTrustRegistry V2 Security & Integrity Suite", function () {
     assert.equal(page2.length, 3);
     assert.equal(Number(page1[0].stage), LifecycleStage.ISSUED);
     assert.equal(Number(page2[2].stage), LifecycleStage.CLOSED);
+  });
+
+  it("10. Blocks same-signer and same-actor self-approval even across distinct keyIds", async () => {
+    await (await registry.connect(orgAdminA).setOrganizationApprovalPolicy(orgA, true)).wait();
+    const keySameSignerApprover = canonicalKeyId("key-same-signer-approver");
+    const keySameActorDifferentWallet = canonicalKeyId("key-same-actor-diff-wallet");
+
+    await (
+      await registry
+        .connect(orgAdminA)
+        .registerIssuerKey(
+          keySameSignerApprover,
+          orgA,
+          issuerA.address,
+          sha256TextHex("other-actor"),
+          sha256TextHex("pqc-2"),
+          1,
+          ROLE_APPROVER,
+          0
+        )
+    ).wait();
+    await (
+      await registry
+        .connect(orgAdminA)
+        .registerIssuerKey(
+          keySameActorDifferentWallet,
+          orgA,
+          attacker.address,
+          sha256TextHex("actor-issuer-a"),
+          sha256TextHex("pqc-3"),
+          1,
+          ROLE_APPROVER,
+          0
+        )
+    ).wait();
+
+    const docId = canonicalDocId("GHZ-SELF-APP-BLOCK");
+    await signAndAnchor({
+      docId,
+      orgId: orgA,
+      merkleRoot: sha256TextHex("sa-root"),
+      fileHash: sha256TextHex("sa-file"),
+      contentHash: sha256TextHex("sa-meta"),
+      keyId: keyIssuerA,
+      signer: issuerA,
+      relayer: relayerA,
+    });
+
+    const deadline = await futureDeadline();
+    const pqcApprove = sha256TextHex("pqc-app");
+
+    // 1. Same signer address with different keyId must revert
+    const nonce1 = await registry.nonces(issuerA.address);
+    const sig1 = await issuerA.signTypedData(
+      domain,
+      { ApproveDocument: EIP712_TYPES.ApproveDocument },
+      { docId, keyId: keySameSignerApprover, pqcSignatureHash: pqcApprove, nonce: nonce1, deadline }
+    );
+    await expectRevert(
+      registry.connect(relayerA).approveDocument(docId, keySameSignerApprover, pqcApprove, deadline, sig1),
+      "Same signer cannot self-approve"
+    );
+
+    // 2. Different signer address with same actorIdentityHash must revert
+    const nonce2 = await registry.nonces(attacker.address);
+    const sig2 = await attacker.signTypedData(
+      domain,
+      { ApproveDocument: EIP712_TYPES.ApproveDocument },
+      { docId, keyId: keySameActorDifferentWallet, pqcSignatureHash: pqcApprove, nonce: nonce2, deadline }
+    );
+    await expectRevert(
+      registry.connect(relayerA).approveDocument(docId, keySameActorDifferentWallet, pqcApprove, deadline, sig2),
+      "Same actor cannot self-approve"
+    );
+  });
+
+  it("11. Enforces Merkle proof depth/bounds & makes SUPERSEDED/REVOKED terminal", async () => {
+    const payload = Buffer.from("MERKLE BOUNDS TEST ".repeat(200), "utf8");
+    const tree = buildChunkedMerkleTree(payload, 1024);
+    const docV1 = canonicalDocId("GHZ-BOUNDS-V1");
+    await signAndAnchor({
+      docId: docV1,
+      orgId: orgA,
+      merkleRoot: tree.merkleRoot,
+      fileHash: sha256TextHex("b-file-1"),
+      contentHash: sha256TextHex("b-meta-1"),
+      totalChunks: tree.totalChunks,
+      totalTokens: tree.totalTokens,
+      keyId: keyIssuerA,
+      signer: issuerA,
+      relayer: relayerA,
+    });
+
+    const proof0 = getMerkleProof(tree, 0);
+    // Out-of-bounds leafIndex fails
+    assert.equal(
+      await registry.verifyMerkleProof(docV1, tree.leaves[0], proof0, tree.totalChunks + 1),
+      false
+    );
+    // Shortened/truncated proof fails
+    assert.equal(
+      await registry.verifyMerkleProof(docV1, tree.leaves[0], proof0.slice(0, proof0.length - 1), 0),
+      false
+    );
+
+    // Supersede V1 with V2 -> verifyMerkleProof returns false on V1, verifyHistoricalMerkleProof reports SUPERSEDED
+    const docV2 = canonicalDocId("GHZ-BOUNDS-V2");
+    await signAndAnchor({
+      docId: docV2,
+      orgId: orgA,
+      merkleRoot: tree.merkleRoot,
+      fileHash: sha256TextHex("b-file-2"),
+      contentHash: sha256TextHex("b-meta-2"),
+      totalChunks: tree.totalChunks,
+      totalTokens: tree.totalTokens,
+      previousDocId: docV1,
+      keyId: keyIssuerA,
+      signer: issuerA,
+      relayer: relayerA,
+    });
+
+    assert.equal(await registry.verifyMerkleProof(docV1, tree.leaves[0], proof0, 0), false);
+    const hist = await registry.verifyHistoricalMerkleProof(docV1, tree.leaves[0], proof0, 0);
+    assert.equal(hist.rootMatched, true);
+    assert.equal(Number(hist.status), 3); // SUPERSEDED
+    assert.equal(hist.supersededBy, docV2);
+
+    // Superseded V1 cannot be revoked or re-updated
+    const deadline = await futureDeadline();
+    const rHash = sha256TextHex("late-revoke");
+    const pSig = sha256TextHex("pqc-r");
+    const rNonce = await registry.nonces(revokerA.address);
+    const rSig = await revokerA.signTypedData(
+      domain,
+      { RevokeDocument: EIP712_TYPES.RevokeDocument },
+      { docId: docV1, revokeReasonHash: rHash, keyId: keyRevokerA, pqcSignatureHash: pSig, nonce: rNonce, deadline }
+    );
+    await expectRevert(
+      registry.connect(relayerA).revokeDocument(docV1, rHash, keyRevokerA, pSig, deadline, rSig),
+      "Document in terminal state"
+    );
   });
 });

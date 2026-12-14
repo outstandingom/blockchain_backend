@@ -10,17 +10,19 @@ import {
   toBytes32Hash,
 } from "./merkle";
 import {
-  computeHybridPqcSignatureHash,
-  deriveOrgSigner,
+  buildActorIdentityHash,
   EIP712_TYPES,
   getEip712Domain,
+  getOrCreateActiveIssuerKey,
+  IndependentIssuerKeyMaterial,
+  markIssuerKeyRevokedInDb,
   ROLE_APPROVER,
   ROLE_ISSUER,
-  ROLE_OPERATOR,
+  ROLE_OPS_WITHOUT_APPROVER,
+  ROLE_ORG_ADMIN,
   ROLE_REVOKER,
+  signPayloadMlDsa65,
 } from "./signer";
-
-const ROLE_OPS_MASK = ROLE_ISSUER | ROLE_REVOKER | ROLE_OPERATOR; // 14 (excludes APPROVER)
 
 const TRUST_REGISTRY_V2_ABI = [
   "function PLATFORM_ORG_ID() external view returns (bytes32)",
@@ -31,14 +33,15 @@ const TRUST_REGISTRY_V2_ABI = [
   "function setOrganizationStatus(bytes32 _orgId, bool _active) external",
   "function setOrganizationApprovalPolicy(bytes32 _orgId, bool _requireApproval) external",
   "function getOrganization(bytes32 _orgId) external view returns (tuple(bytes32 orgId, bytes32 metadataCommitment, address orgAdmin, bool active, bool requireApproval, uint64 registeredAt, uint64 updatedAt, bool exists))",
-  "function registerIssuerKeyBySig(bytes32 _keyId, bytes32 _orgId, address _ecdsaSigner, bytes32 _pqcPublicKeyHash, uint32 _keyVersion, uint8 _roleMask, uint64 _expiresAt, uint256 _deadline, bytes _orgAdminSig) external",
+  "function registerIssuerKeyBySig(bytes32 _keyId, bytes32 _orgId, address _ecdsaSigner, bytes32 _actorIdentityHash, bytes32 _pqcPublicKeyHash, uint32 _keyVersion, uint8 _roleMask, uint64 _expiresAt, uint256 _deadline, bytes _orgAdminSig) external",
   "function revokeIssuerKeyBySig(bytes32 _keyId, uint256 _deadline, bytes _orgAdminSig) external",
-  "function getIssuerKey(bytes32 _keyId) external view returns (tuple(bytes32 keyId, bytes32 orgId, address ecdsaSigner, bytes32 pqcPublicKeyHash, uint32 keyVersion, uint8 roleMask, bool active, uint64 registeredAt, uint64 expiresAt, uint64 revokedAt, bool exists))",
+  "function getIssuerKey(bytes32 _keyId) external view returns (tuple(bytes32 keyId, bytes32 orgId, address ecdsaSigner, bytes32 actorIdentityHash, bytes32 pqcPublicKeyHash, uint32 keyVersion, uint8 roleMask, bool active, uint64 registeredAt, uint64 expiresAt, uint64 revokedAt, bool exists))",
   "function anchorDocument(tuple(bytes32 docId, bytes32 orgId, bytes32 merkleRoot, bytes32 fileHash, bytes32 contentHash, bytes32 storageCommitment, uint32 totalChunks, uint32 totalTokens, bytes32 docTypeHash, bytes32 previousDocId, bytes32 keyId, bytes32 pqcSignatureHash, uint256 deadline) p, bytes _issuerSig) external",
   "function approveDocument(bytes32 _docId, bytes32 _approverKeyId, bytes32 _pqcSignatureHash, uint256 _deadline, bytes _approverSig) external",
   "function revokeDocument(bytes32 _docId, bytes32 _revokeReasonHash, bytes32 _revokerKeyId, bytes32 _pqcSignatureHash, uint256 _deadline, bytes _revokerSig) external",
   "function recordProcessStep(tuple(bytes32 docId, uint8 stage, bytes32 actorIdHash, bytes32 evidenceHash, bytes32 notesHash, bytes32 keyId, bytes32 pqcSignatureHash, uint256 deadline) p, bytes _operatorSig) external returns (uint32 stepIndex)",
   "function verifyMerkleProof(bytes32 _docId, bytes32 _leafHash, bytes32[] _proof, uint256 _leafIndex) external view returns (bool)",
+  "function verifyHistoricalMerkleProof(bytes32 _docId, bytes32 _leafHash, bytes32[] _proof, uint256 _leafIndex) external view returns (bool rootMatched, uint8 status, bytes32 supersededBy)",
   "function getDocument(bytes32 _docId) external view returns (tuple(bytes32 docId, bytes32 orgId, bytes32 merkleRoot, bytes32 fileHash, bytes32 contentHash, bytes32 storageCommitment, bytes32 docTypeHash, bytes32 issuerKeyId, bytes32 approverKeyId, bytes32 previousDocId, bytes32 supersededByDocId, bytes32 pqcSignatureHash, bytes32 revokeReasonHash, uint32 version, uint32 totalChunks, uint32 totalTokens, uint64 anchoredAt, uint64 updatedAt, uint8 status, uint8 currentStage, bool exists))",
   "function getProcessSteps(bytes32 _docId, uint256 _offset, uint256 _limit) external view returns (tuple(uint32 stepIndex, uint8 stage, bytes32 actorIdHash, bytes32 evidenceHash, bytes32 notesHash, bytes32 keyId, bytes32 pqcSignatureHash, uint64 timestamp)[] steps, uint256 total)",
   "function getDocsByFileHash(bytes32 _fileHash, uint256 _offset, uint256 _limit) external view returns (bytes32[] docIds, uint256 total)",
@@ -62,8 +65,12 @@ export interface OnChainTxResult {
   relayerAddress: string | null;
   explorerUrl: string | null;
   network: string;
+  keyIdLabel?: string;
   keyId?: string;
   signerAddress?: string;
+  ecdsaSignature?: string;
+  pqcAlgorithm?: string;
+  pqcSignatureB64?: string;
   pqcSignatureHash?: string;
   error?: string;
 }
@@ -132,8 +139,12 @@ class ArbitrumRelayerService {
       relayerWallet: ethers.Wallet
     ) => Promise<{
       tx: ethers.TransactionResponse;
+      keyIdLabel?: string;
       keyId?: string;
       signerAddress?: string;
+      ecdsaSignature?: string;
+      pqcAlgorithm?: string;
+      pqcSignatureB64?: string;
       pqcSignatureHash?: string;
     }>
   ): Promise<OnChainTxResult> {
@@ -153,87 +164,102 @@ class ArbitrumRelayerService {
 
     return this.enqueueTx(async () => {
       const { contract, wallet } = this.getWriteContract();
-      const { tx, keyId, signerAddress, pqcSignatureHash } = await callFn(contract, wallet);
-      const receipt = await tx.wait();
-      const txHash = receipt?.hash || tx.hash;
+      const res = await callFn(contract, wallet);
+      const receipt = await res.tx.wait();
+      if (!receipt || receipt.status !== 1) {
+        throw new Error(`${label} transaction reverted on-chain`);
+      }
+      const txHash = receipt.hash || res.tx.hash;
       return {
         anchored: true,
         txHash,
-        blockNumber: receipt?.blockNumber ?? null,
-        blockHash: receipt?.blockHash ?? null,
+        blockNumber: receipt.blockNumber ?? null,
+        blockHash: receipt.blockHash ?? null,
         contractAddress: config.trustRegistryAddress,
         relayerAddress: wallet.address,
         explorerUrl: `${config.chainExplorerUrl}/tx/${txHash}`,
         network: config.chainNetwork,
-        keyId,
-        signerAddress,
-        pqcSignatureHash,
+        keyIdLabel: res.keyIdLabel,
+        keyId: res.keyId,
+        signerAddress: res.signerAddress,
+        ecdsaSignature: res.ecdsaSignature,
+        pqcAlgorithm: res.pqcAlgorithm,
+        pqcSignatureB64: res.pqcSignatureB64,
+        pqcSignatureHash: res.pqcSignatureHash,
       };
     });
   }
 
-  private async ensureOrgAndKey(
-    contract: ethers.Contract,
-    orgIdRaw: string,
-    role: "issuer" | "approver" = "issuer",
-    metadataHash = "",
-    requireApproval = false
-  ): Promise<{
+  private async ensureOrgAndKey(params: {
+    contract: ethers.Contract;
+    orgIdRaw: string;
+    actorUserId: string;
+    requiredRoleBit: number;
+    metadataHash?: string;
+    requireApproval?: boolean;
+  }): Promise<{
     orgIdHash: string;
-    keyIdHash: string;
-    keyIdLabel: string;
-    signerWallet: ethers.Wallet;
     domain: ReturnType<typeof getEip712Domain>;
+    issuerKey: IndependentIssuerKeyMaterial;
   }> {
-    const orgIdHash = canonicalOrgId(orgIdRaw);
+    const orgIdHash = canonicalOrgId(params.orgIdRaw);
     const domain = getEip712Domain(this.getChainId(), config.trustRegistryAddress);
-    const adminDerived = deriveOrgSigner(orgIdRaw, "admin", 1);
 
-    const existingOrg = await contract.getOrganization(orgIdHash);
+    // Each org has an independent CSPRNG admin key + each approved user has independent ECDSA + ML-DSA-65 keys
+    const adminKey = await getOrCreateActiveIssuerKey({
+      orgId: params.orgIdRaw,
+      userId: params.actorUserId,
+      requiredRoleBit: ROLE_ORG_ADMIN,
+    });
+
+    const existingOrg = await params.contract.getOrganization(orgIdHash);
     if (!existingOrg.exists) {
-      const metaCommitment = metadataHash
-        ? toBytes32Hash(metadataHash, "growhaz:org-meta:")
-        : toBytes32Hash(orgIdRaw, "growhaz:org-meta:");
-      const regTx = await contract.registerOrganization(
+      const metaCommitment = params.metadataHash
+        ? toBytes32Hash(params.metadataHash, "growhaz:org-meta:")
+        : toBytes32Hash(params.orgIdRaw, "growhaz:org-meta:");
+      const regTx = await params.contract.registerOrganization(
         orgIdHash,
         metaCommitment,
-        adminDerived.wallet.address,
-        requireApproval
+        adminKey.wallet.address,
+        Boolean(params.requireApproval)
       );
       await regTx.wait();
     }
 
-    const opDerived = deriveOrgSigner(orgIdRaw, role, 1);
-    const keyIdHash = canonicalKeyId(opDerived.keyIdLabel);
-    const existingKey = await contract.getIssuerKey(keyIdHash);
+    const issuerKey = await getOrCreateActiveIssuerKey({
+      orgId: params.orgIdRaw,
+      userId: params.actorUserId,
+      requiredRoleBit: params.requiredRoleBit,
+    });
 
+    const existingKey = await params.contract.getIssuerKey(issuerKey.keyIdHash);
     if (!existingKey.exists) {
-      const orgAdminAddr = existingOrg.exists ? existingOrg.orgAdmin : adminDerived.wallet.address;
-      // Only auto-register via adminDerived if orgAdmin matches our derived admin key
-      if (orgAdminAddr.toLowerCase() === adminDerived.wallet.address.toLowerCase()) {
+      const orgNow = await params.contract.getOrganization(orgIdHash);
+      if (orgNow.orgAdmin.toLowerCase() === adminKey.wallet.address.toLowerCase()) {
         const deadline = Math.floor(Date.now() / 1000) + 600;
-        const nonce = await contract.nonces(adminDerived.wallet.address);
-        const roleMask = role === "approver" ? ROLE_APPROVER : ROLE_OPS_MASK;
+        const nonce = await params.contract.nonces(adminKey.wallet.address);
         const payload = {
-          keyId: keyIdHash,
+          keyId: issuerKey.keyIdHash,
           orgId: orgIdHash,
-          ecdsaSigner: opDerived.wallet.address,
-          pqcPublicKeyHash: opDerived.pqcPublicKeyHash,
-          keyVersion: 1,
-          roleMask,
+          ecdsaSigner: issuerKey.wallet.address,
+          actorIdentityHash: issuerKey.actorIdentityHash,
+          pqcPublicKeyHash: issuerKey.pqcPublicKeyHash,
+          keyVersion: issuerKey.keyVersion,
+          roleMask: issuerKey.roleMask,
           expiresAt: 0,
           nonce,
           deadline,
         };
-        const sig = await adminDerived.wallet.signTypedData(
+        const sig = await adminKey.wallet.signTypedData(
           domain,
           { RegisterIssuerKey: EIP712_TYPES.RegisterIssuerKey },
           payload
         );
-        const keyTx = await contract.registerIssuerKeyBySig(
+        const keyTx = await params.contract.registerIssuerKeyBySig(
           payload.keyId,
           payload.orgId,
           payload.ecdsaSigner,
+          payload.actorIdentityHash,
           payload.pqcPublicKeyHash,
           payload.keyVersion,
           payload.roleMask,
@@ -245,17 +271,12 @@ class ArbitrumRelayerService {
       }
     }
 
-    return {
-      orgIdHash,
-      keyIdHash,
-      keyIdLabel: opDerived.keyIdLabel,
-      signerWallet: opDerived.wallet,
-      domain,
-    };
+    return { orgIdHash, domain, issuerKey };
   }
 
   public async registerOrganizationOnChain(params: {
     orgId: string;
+    orgAdminUserId: string;
     orgName: string;
     orgType: string;
     metadataHash: string;
@@ -264,11 +285,15 @@ class ArbitrumRelayerService {
   }): Promise<OnChainTxResult> {
     return this.sendContractTx("registerOrganization", async (c) => {
       const orgIdHash = canonicalOrgId(params.orgId);
-      const adminDerived = deriveOrgSigner(params.orgId, "admin", 1);
+      const adminKey = await getOrCreateActiveIssuerKey({
+        orgId: params.orgId,
+        userId: params.orgAdminUserId,
+        requiredRoleBit: ROLE_ORG_ADMIN,
+      });
       const resolvedAdmin =
         params.orgAdminAddress && ethers.isAddress(params.orgAdminAddress)
           ? params.orgAdminAddress
-          : adminDerived.wallet.address;
+          : adminKey.wallet.address;
       const metaCommitment = toBytes32Hash(
         params.metadataHash || `${params.orgName}:${params.orgType}`,
         "growhaz:org-meta:"
@@ -286,6 +311,8 @@ class ArbitrumRelayerService {
 
   public async registerIssuerKeyOnChain(params: {
     orgId: string;
+    adminUserId: string;
+    targetUserId: string;
     keyLabel: string;
     ecdsaSigner: string;
     pqcPublicKeyHash?: string;
@@ -299,26 +326,32 @@ class ArbitrumRelayerService {
       const orgIdHash = canonicalOrgId(params.orgId);
       const keyIdHash = canonicalKeyId(params.keyLabel);
       const domain = getEip712Domain(this.getChainId(), config.trustRegistryAddress);
-      const adminDerived = deriveOrgSigner(params.orgId, "admin", 1);
+      const adminKey = await getOrCreateActiveIssuerKey({
+        orgId: params.orgId,
+        userId: params.adminUserId,
+        requiredRoleBit: ROLE_ORG_ADMIN,
+      });
 
+      const actorIdentityHash = buildActorIdentityHash(params.targetUserId, params.orgId);
       const pqcHash = params.pqcPublicKeyHash
         ? toBytes32Hash(params.pqcPublicKeyHash)
         : toBytes32Hash(params.ecdsaSigner, "growhaz:pqc-pub:");
       const keyVersion = params.keyVersion ?? 1;
-      const roleMask = params.roleMask ?? ROLE_OPS_MASK;
+      const roleMask = params.roleMask ?? ROLE_OPS_WITHOUT_APPROVER;
       const expiresAt = params.expiresAt ?? 0;
       const deadline = params.deadline ?? Math.floor(Date.now() / 1000) + 600;
 
       let sig = params.orgAdminSignature;
       if (!sig) {
-        const nonce = await c.nonces(adminDerived.wallet.address);
-        sig = await adminDerived.wallet.signTypedData(
+        const nonce = await c.nonces(adminKey.wallet.address);
+        sig = await adminKey.wallet.signTypedData(
           domain,
           { RegisterIssuerKey: EIP712_TYPES.RegisterIssuerKey },
           {
             keyId: keyIdHash,
             orgId: orgIdHash,
             ecdsaSigner: params.ecdsaSigner,
+            actorIdentityHash,
             pqcPublicKeyHash: pqcHash,
             keyVersion,
             roleMask,
@@ -333,6 +366,7 @@ class ArbitrumRelayerService {
         keyIdHash,
         orgIdHash,
         params.ecdsaSigner,
+        actorIdentityHash,
         pqcHash,
         keyVersion,
         roleMask,
@@ -340,27 +374,37 @@ class ArbitrumRelayerService {
         deadline,
         sig
       );
-      return { tx, keyId: keyIdHash, signerAddress: params.ecdsaSigner };
+      return {
+        tx,
+        keyIdLabel: params.keyLabel,
+        keyId: keyIdHash,
+        signerAddress: params.ecdsaSigner,
+      };
     });
   }
 
   public async revokeIssuerKeyOnChain(params: {
     orgId: string;
+    adminUserId: string;
     keyLabel: string;
     deadline?: number;
     orgAdminSignature?: string;
   }): Promise<OnChainTxResult> {
-    return this.sendContractTx("revokeIssuerKey", async (c) => {
+    const result = await this.sendContractTx("revokeIssuerKey", async (c) => {
       const orgIdHash = canonicalOrgId(params.orgId);
       const keyIdHash = canonicalKeyId(params.keyLabel);
       const domain = getEip712Domain(this.getChainId(), config.trustRegistryAddress);
-      const adminDerived = deriveOrgSigner(params.orgId, "admin", 1);
+      const adminKey = await getOrCreateActiveIssuerKey({
+        orgId: params.orgId,
+        userId: params.adminUserId,
+        requiredRoleBit: ROLE_ORG_ADMIN,
+      });
       const deadline = params.deadline ?? Math.floor(Date.now() / 1000) + 600;
 
       let sig = params.orgAdminSignature;
       if (!sig) {
-        const nonce = await c.nonces(adminDerived.wallet.address);
-        sig = await adminDerived.wallet.signTypedData(
+        const nonce = await c.nonces(adminKey.wallet.address);
+        sig = await adminKey.wallet.signTypedData(
           domain,
           { RevokeIssuerKey: EIP712_TYPES.RevokeIssuerKey },
           { keyId: keyIdHash, orgId: orgIdHash, nonce, deadline }
@@ -368,13 +412,17 @@ class ArbitrumRelayerService {
       }
 
       const tx = await c.revokeIssuerKeyBySig(keyIdHash, deadline, sig);
-      return { tx, keyId: keyIdHash };
+      return { tx, keyIdLabel: params.keyLabel, keyId: keyIdHash };
     });
+
+    await markIssuerKeyRevokedInDb(params.keyLabel, params.adminUserId);
+    return result;
   }
 
   public async anchorDocumentOnChain(params: {
     docId: string;
     orgId: string;
+    actorUserId: string;
     merkleRoot: string;
     fileHash: string;
     contentHash: string;
@@ -383,16 +431,25 @@ class ArbitrumRelayerService {
     totalTokens?: number;
     docType: string;
     previousDocId?: string;
+    requireApproval?: boolean;
     externalSignature?: string;
     externalKeyLabel?: string;
     externalDeadline?: number;
-    externalPqcSigHex?: string;
+    externalPqcSigB64?: string;
   }): Promise<OnChainTxResult> {
     return this.sendContractTx("anchorDocument", async (c) => {
       const orgKey = params.orgId?.trim();
       if (!orgKey) throw new Error("orgId is required");
 
-      const ctx = await this.ensureOrgAndKey(c, orgKey, "issuer", params.fileHash);
+      const ctx = await this.ensureOrgAndKey({
+        contract: c,
+        orgIdRaw: orgKey,
+        actorUserId: params.actorUserId,
+        requiredRoleBit: ROLE_ISSUER,
+        metadataHash: params.fileHash,
+        requireApproval: params.requireApproval,
+      });
+
       const docIdHash = canonicalDocId(params.docId);
       const merkleRootHash = toBytes32Hash(params.merkleRoot);
       const fileHashBytes = toBytes32Hash(params.fileHash);
@@ -407,16 +464,19 @@ class ArbitrumRelayerService {
 
       const keyIdHash = params.externalKeyLabel
         ? canonicalKeyId(params.externalKeyLabel)
-        : ctx.keyIdHash;
+        : ctx.issuerKey.keyIdHash;
       const keyRecord = await c.getIssuerKey(keyIdHash);
-      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.signerWallet.address;
+      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.issuerKey.wallet.address;
 
-      const pqcSigHash = computeHybridPqcSignatureHash(
-        `${docIdHash}:${merkleRootHash}:${fileHashBytes}`,
-        orgKey,
-        params.externalKeyLabel || ctx.keyIdLabel,
-        params.externalPqcSigHex
-      );
+      // Real FIPS 204 ML-DSA-65 signature over canonical document digest
+      const canonicalPqcMessage = `growhaz:v2:anchor:${docIdHash}:${ctx.orgIdHash}:${merkleRootHash}:${fileHashBytes}:${contentHashBytes}`;
+      const pqcSig = params.externalPqcSigB64
+        ? {
+            algorithm: "ML-DSA-65" as const,
+            signatureB64: params.externalPqcSigB64,
+            signatureHash: toBytes32Hash(params.externalPqcSigB64, "growhaz:pqc-sig:"),
+          }
+        : await signPayloadMlDsa65(canonicalPqcMessage, ctx.issuerKey);
 
       const deadline = params.externalDeadline ?? Math.floor(Date.now() / 1000) + 600;
       const nonce = await c.nonces(signerAddr);
@@ -433,64 +493,92 @@ class ArbitrumRelayerService {
         docTypeHash,
         previousDocId: previousDocIdHash,
         keyId: keyIdHash,
-        pqcSignatureHash: pqcSigHash,
+        pqcSignatureHash: pqcSig.signatureHash,
         deadline,
       };
 
       const sig =
         params.externalSignature ||
-        (await ctx.signerWallet.signTypedData(
+        (await ctx.issuerKey.wallet.signTypedData(
           ctx.domain,
           { AnchorDocument: EIP712_TYPES.AnchorDocument },
           { ...anchorParams, nonce }
         ));
 
       const tx = await c.anchorDocument(anchorParams, sig);
-      return { tx, keyId: keyIdHash, signerAddress: signerAddr, pqcSignatureHash: pqcSigHash };
+      return {
+        tx,
+        keyIdLabel: params.externalKeyLabel || ctx.issuerKey.keyIdLabel,
+        keyId: keyIdHash,
+        signerAddress: signerAddr,
+        ecdsaSignature: sig,
+        pqcAlgorithm: pqcSig.algorithm,
+        pqcSignatureB64: pqcSig.signatureB64,
+        pqcSignatureHash: pqcSig.signatureHash,
+      };
     });
   }
 
   public async approveDocumentOnChain(params: {
     docId: string;
     orgId: string;
+    approverUserId: string;
     externalSignature?: string;
     externalKeyLabel?: string;
     externalDeadline?: number;
-    externalPqcSigHex?: string;
+    externalPqcSigB64?: string;
   }): Promise<OnChainTxResult> {
     return this.sendContractTx("approveDocument", async (c) => {
-      const ctx = await this.ensureOrgAndKey(c, params.orgId, "approver");
+      const ctx = await this.ensureOrgAndKey({
+        contract: c,
+        orgIdRaw: params.orgId,
+        actorUserId: params.approverUserId,
+        requiredRoleBit: ROLE_APPROVER,
+      });
+
       const docIdHash = canonicalDocId(params.docId);
       const keyIdHash = params.externalKeyLabel
         ? canonicalKeyId(params.externalKeyLabel)
-        : ctx.keyIdHash;
+        : ctx.issuerKey.keyIdHash;
       const keyRecord = await c.getIssuerKey(keyIdHash);
-      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.signerWallet.address;
+      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.issuerKey.wallet.address;
       const deadline = params.externalDeadline ?? Math.floor(Date.now() / 1000) + 600;
-      const pqcSigHash = computeHybridPqcSignatureHash(
-        `approve:${docIdHash}`,
-        params.orgId,
-        params.externalKeyLabel || ctx.keyIdLabel,
-        params.externalPqcSigHex
-      );
-      const nonce = await c.nonces(signerAddr);
 
+      const pqcSig = params.externalPqcSigB64
+        ? {
+            algorithm: "ML-DSA-65" as const,
+            signatureB64: params.externalPqcSigB64,
+            signatureHash: toBytes32Hash(params.externalPqcSigB64, "growhaz:pqc-sig:"),
+          }
+        : await signPayloadMlDsa65(`growhaz:v2:approve:${docIdHash}`, ctx.issuerKey);
+
+      const nonce = await c.nonces(signerAddr);
       const sig =
         params.externalSignature ||
-        (await ctx.signerWallet.signTypedData(
+        (await ctx.issuerKey.wallet.signTypedData(
           ctx.domain,
           { ApproveDocument: EIP712_TYPES.ApproveDocument },
-          { docId: docIdHash, keyId: keyIdHash, pqcSignatureHash: pqcSigHash, nonce, deadline }
+          { docId: docIdHash, keyId: keyIdHash, pqcSignatureHash: pqcSig.signatureHash, nonce, deadline }
         ));
 
-      const tx = await c.approveDocument(docIdHash, keyIdHash, pqcSigHash, deadline, sig);
-      return { tx, keyId: keyIdHash, signerAddress: signerAddr, pqcSignatureHash: pqcSigHash };
+      const tx = await c.approveDocument(docIdHash, keyIdHash, pqcSig.signatureHash, deadline, sig);
+      return {
+        tx,
+        keyIdLabel: params.externalKeyLabel || ctx.issuerKey.keyIdLabel,
+        keyId: keyIdHash,
+        signerAddress: signerAddr,
+        ecdsaSignature: sig,
+        pqcAlgorithm: pqcSig.algorithm,
+        pqcSignatureB64: pqcSig.signatureB64,
+        pqcSignatureHash: pqcSig.signatureHash,
+      };
     });
   }
 
   public async recordProcessStepOnChain(params: {
     docId: string;
-    orgId?: string;
+    orgId: string;
+    actorUserId: string;
     stage: string | number;
     actorName: string;
     actorRole: string;
@@ -499,24 +587,26 @@ class ArbitrumRelayerService {
     externalSignature?: string;
     externalKeyLabel?: string;
     externalDeadline?: number;
-    externalPqcSigHex?: string;
+    externalPqcSigB64?: string;
   }): Promise<OnChainTxResult> {
     return this.sendContractTx("recordProcessStep", async (c) => {
       const docIdHash = canonicalDocId(params.docId);
       const docRec = await c.getDocument(docIdHash);
       if (!docRec.exists) throw new Error("Document not anchored on-chain");
 
-      const resolvedOrgId = params.orgId || docRec.orgId;
-      const ctx = await this.ensureOrgAndKey(c, resolvedOrgId, "issuer");
+      const ctx = await this.ensureOrgAndKey({
+        contract: c,
+        orgIdRaw: params.orgId,
+        actorUserId: params.actorUserId,
+        requiredRoleBit: ROLE_OPS_WITHOUT_APPROVER,
+      });
+
       const stageEnum = mapStageToEnum(params.stage);
       if (stageEnum === LifecycleStage.NONE || stageEnum === LifecycleStage.ISSUED) {
         throw new Error(`Invalid transition target stage: ${params.stage}`);
       }
 
-      const actorIdHash = toBytes32Hash(
-        `${params.actorName}:${params.actorRole}`,
-        "growhaz:actor:"
-      );
+      const actorIdHash = buildActorIdentityHash(params.actorUserId, params.orgId);
       const evidenceBytes = params.evidenceHash
         ? toBytes32Hash(params.evidenceHash, "growhaz:evidence:")
         : ethers.ZeroHash;
@@ -526,15 +616,21 @@ class ArbitrumRelayerService {
 
       const keyIdHash = params.externalKeyLabel
         ? canonicalKeyId(params.externalKeyLabel)
-        : ctx.keyIdHash;
+        : ctx.issuerKey.keyIdHash;
       const keyRecord = await c.getIssuerKey(keyIdHash);
-      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.signerWallet.address;
-      const pqcSigHash = computeHybridPqcSignatureHash(
-        `step:${docIdHash}:${stageEnum}:${evidenceBytes}`,
-        resolvedOrgId,
-        params.externalKeyLabel || ctx.keyIdLabel,
-        params.externalPqcSigHex
-      );
+      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.issuerKey.wallet.address;
+
+      const pqcSig = params.externalPqcSigB64
+        ? {
+            algorithm: "ML-DSA-65" as const,
+            signatureB64: params.externalPqcSigB64,
+            signatureHash: toBytes32Hash(params.externalPqcSigB64, "growhaz:pqc-sig:"),
+          }
+        : await signPayloadMlDsa65(
+            `growhaz:v2:step:${docIdHash}:${stageEnum}:${evidenceBytes}`,
+            ctx.issuerKey
+          );
+
       const deadline = params.externalDeadline ?? Math.floor(Date.now() / 1000) + 600;
       const nonce = await c.nonces(signerAddr);
 
@@ -545,64 +641,85 @@ class ArbitrumRelayerService {
         evidenceHash: evidenceBytes,
         notesHash: notesBytes,
         keyId: keyIdHash,
-        pqcSignatureHash: pqcSigHash,
+        pqcSignatureHash: pqcSig.signatureHash,
         deadline,
       };
 
       const sig =
         params.externalSignature ||
-        (await ctx.signerWallet.signTypedData(
+        (await ctx.issuerKey.wallet.signTypedData(
           ctx.domain,
           { RecordProcessStep: EIP712_TYPES.RecordProcessStep },
           { ...stepParams, nonce }
         ));
 
       const tx = await c.recordProcessStep(stepParams, sig);
-      return { tx, keyId: keyIdHash, signerAddress: signerAddr, pqcSignatureHash: pqcSigHash };
+      return {
+        tx,
+        keyIdLabel: params.externalKeyLabel || ctx.issuerKey.keyIdLabel,
+        keyId: keyIdHash,
+        signerAddress: signerAddr,
+        ecdsaSignature: sig,
+        pqcAlgorithm: pqcSig.algorithm,
+        pqcSignatureB64: pqcSig.signatureB64,
+        pqcSignatureHash: pqcSig.signatureHash,
+      };
     });
   }
 
-  public async revokeDocumentOnChain(
-    docId: string,
-    reason: string,
-    orgId?: string,
-    externalSignature?: string,
-    externalKeyLabel?: string,
-    externalDeadline?: number,
-    externalPqcSigHex?: string
-  ): Promise<OnChainTxResult> {
+  public async revokeDocumentOnChain(params: {
+    docId: string;
+    orgId: string;
+    actorUserId: string;
+    reason: string;
+    externalSignature?: string;
+    externalKeyLabel?: string;
+    externalDeadline?: number;
+    externalPqcSigB64?: string;
+  }): Promise<OnChainTxResult> {
     return this.sendContractTx("revokeDocument", async (c) => {
-      const docIdHash = canonicalDocId(docId);
+      const docIdHash = canonicalDocId(params.docId);
       const docRec = await c.getDocument(docIdHash);
       if (!docRec.exists) throw new Error("Document not anchored on-chain");
 
-      const resolvedOrgId = orgId || docRec.orgId;
-      const ctx = await this.ensureOrgAndKey(c, resolvedOrgId, "issuer");
-      const reasonHash = toBytes32Hash(reason || "Revoked by issuer", "growhaz:revoke:");
-      const keyIdHash = externalKeyLabel
-        ? canonicalKeyId(externalKeyLabel)
-        : ctx.keyIdHash;
+      const ctx = await this.ensureOrgAndKey({
+        contract: c,
+        orgIdRaw: params.orgId,
+        actorUserId: params.actorUserId,
+        requiredRoleBit: ROLE_REVOKER,
+      });
+
+      const reasonHash = toBytes32Hash(params.reason || "Revoked by issuer", "growhaz:revoke:");
+      const keyIdHash = params.externalKeyLabel
+        ? canonicalKeyId(params.externalKeyLabel)
+        : ctx.issuerKey.keyIdHash;
       const keyRecord = await c.getIssuerKey(keyIdHash);
-      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.signerWallet.address;
-      const pqcSigHash = computeHybridPqcSignatureHash(
-        `revoke:${docIdHash}:${reasonHash}`,
-        resolvedOrgId,
-        externalKeyLabel || ctx.keyIdLabel,
-        externalPqcSigHex
-      );
-      const deadline = externalDeadline ?? Math.floor(Date.now() / 1000) + 600;
+      const signerAddr = keyRecord.exists ? keyRecord.ecdsaSigner : ctx.issuerKey.wallet.address;
+
+      const pqcSig = params.externalPqcSigB64
+        ? {
+            algorithm: "ML-DSA-65" as const,
+            signatureB64: params.externalPqcSigB64,
+            signatureHash: toBytes32Hash(params.externalPqcSigB64, "growhaz:pqc-sig:"),
+          }
+        : await signPayloadMlDsa65(
+            `growhaz:v2:revoke:${docIdHash}:${reasonHash}`,
+            ctx.issuerKey
+          );
+
+      const deadline = params.externalDeadline ?? Math.floor(Date.now() / 1000) + 600;
       const nonce = await c.nonces(signerAddr);
 
       const sig =
-        externalSignature ||
-        (await ctx.signerWallet.signTypedData(
+        params.externalSignature ||
+        (await ctx.issuerKey.wallet.signTypedData(
           ctx.domain,
           { RevokeDocument: EIP712_TYPES.RevokeDocument },
           {
             docId: docIdHash,
             revokeReasonHash: reasonHash,
             keyId: keyIdHash,
-            pqcSignatureHash: pqcSigHash,
+            pqcSignatureHash: pqcSig.signatureHash,
             nonce,
             deadline,
           }
@@ -612,11 +729,20 @@ class ArbitrumRelayerService {
         docIdHash,
         reasonHash,
         keyIdHash,
-        pqcSigHash,
+        pqcSig.signatureHash,
         deadline,
         sig
       );
-      return { tx, keyId: keyIdHash, signerAddress: signerAddr, pqcSignatureHash: pqcSigHash };
+      return {
+        tx,
+        keyIdLabel: params.externalKeyLabel || ctx.issuerKey.keyIdLabel,
+        keyId: keyIdHash,
+        signerAddress: signerAddr,
+        ecdsaSignature: sig,
+        pqcAlgorithm: pqcSig.algorithm,
+        pqcSignatureB64: pqcSig.signatureB64,
+        pqcSignatureHash: pqcSig.signatureHash,
+      };
     });
   }
 
@@ -637,15 +763,19 @@ class ArbitrumRelayerService {
 
   public async verifyOnChain(identifier: string): Promise<{
     configured: boolean;
+    reachable: boolean;
     exists: boolean;
     docIdHash?: string;
     orgIdHash?: string;
+    orgActive?: boolean;
     merkleRoot?: string;
     fileHash?: string;
     contentHash?: string;
     storageCommitment?: string;
     issuerKeyId?: string;
+    issuerKeyActive?: boolean;
     approverKeyId?: string;
+    supersededByDocId?: string;
     version?: number;
     totalChunks?: number;
     totalTokens?: number;
@@ -653,92 +783,83 @@ class ArbitrumRelayerService {
     currentStage?: string;
     anchoredAt?: number;
     revoked?: boolean;
+    superseded?: boolean;
     revokeReasonHash?: string;
     steps?: Array<{
       stepIndex: number;
       stage: string;
-      actorIdHash: string;
-      evidenceHash: string;
-      notesHash: string;
-      keyId: string;
-      pqcSignatureHash: string;
       timestamp: number;
     }>;
   }> {
     const contract = this.getReadContract();
-    if (!contract) return { configured: false, exists: false };
-
-    let resolvedHash = canonicalDocId(identifier);
-    let doc = await contract.getDocument(resolvedHash);
-
-    if (!doc.exists) {
-      const asBytes32 = toBytes32Hash(identifier);
-      const [fileMatches] = await contract.getDocsByFileHash(asBytes32, 0, 1);
-      if (fileMatches && fileMatches.length > 0) {
-        resolvedHash = fileMatches[0];
-        doc = await contract.getDocument(resolvedHash);
-      } else {
-        const [merkleMatches] = await contract.getDocsByMerkleRoot(asBytes32, 0, 1);
-        if (merkleMatches && merkleMatches.length > 0) {
-          resolvedHash = merkleMatches[0];
-          doc = await contract.getDocument(resolvedHash);
-        }
-      }
-    }
-
-    if (!doc.exists) return { configured: true, exists: false };
-
-    let steps: Array<{
-      stepIndex: number;
-      stage: string;
-      actorIdHash: string;
-      evidenceHash: string;
-      notesHash: string;
-      keyId: string;
-      pqcSignatureHash: string;
-      timestamp: number;
-    }> = [];
+    if (!contract) return { configured: false, reachable: false, exists: false };
 
     try {
-      const [rawSteps] = await contract.getProcessSteps(resolvedHash, 0, 100);
-      steps = rawSteps.map((s: any) => ({
+      let resolvedHash = canonicalDocId(identifier);
+      let doc = await contract.getDocument(resolvedHash);
+
+      if (!doc.exists) {
+        const asBytes32 = toBytes32Hash(identifier);
+        const [fileMatches] = await contract.getDocsByFileHash(asBytes32, 0, 1);
+        if (fileMatches && fileMatches.length > 0) {
+          resolvedHash = fileMatches[0];
+          doc = await contract.getDocument(resolvedHash);
+        } else {
+          const [merkleMatches] = await contract.getDocsByMerkleRoot(asBytes32, 0, 1);
+          if (merkleMatches && merkleMatches.length > 0) {
+            resolvedHash = merkleMatches[0];
+            doc = await contract.getDocument(resolvedHash);
+          }
+        }
+      }
+
+      if (!doc.exists) return { configured: true, reachable: true, exists: false };
+
+      const [orgRec, keyRec, rawStepsTuple] = await Promise.all([
+        contract.getOrganization(doc.orgId),
+        contract.getIssuerKey(doc.issuerKeyId),
+        contract.getProcessSteps(resolvedHash, 0, 100).catch(() => [[], 0]),
+      ]);
+
+      const rawSteps = Array.isArray(rawStepsTuple?.[0]) ? rawStepsTuple[0] : [];
+      const steps = rawSteps.map((s: any) => ({
         stepIndex: Number(s.stepIndex ?? s[0]),
         stage: STAGE_NAMES[Number(s.stage ?? s[1])] || String(s.stage ?? s[1]),
-        actorIdHash: String(s.actorIdHash ?? s[2]),
-        evidenceHash: String(s.evidenceHash ?? s[3]),
-        notesHash: String(s.notesHash ?? s[4]),
-        keyId: String(s.keyId ?? s[5]),
-        pqcSignatureHash: String(s.pqcSignatureHash ?? s[6]),
         timestamp: Number(s.timestamp ?? s[7]),
       }));
+
+      const statusNum = Number(doc.status);
+      const stageNum = Number(doc.currentStage);
+
+      return {
+        configured: true,
+        reachable: true,
+        exists: true,
+        docIdHash: String(doc.docId),
+        orgIdHash: String(doc.orgId),
+        orgActive: Boolean(orgRec?.exists && orgRec?.active),
+        merkleRoot: String(doc.merkleRoot),
+        fileHash: String(doc.fileHash),
+        contentHash: String(doc.contentHash),
+        storageCommitment: String(doc.storageCommitment),
+        issuerKeyId: String(doc.issuerKeyId),
+        issuerKeyActive: Boolean(keyRec?.exists && keyRec?.active),
+        approverKeyId: String(doc.approverKeyId),
+        supersededByDocId: String(doc.supersededByDocId),
+        version: Number(doc.version),
+        totalChunks: Number(doc.totalChunks),
+        totalTokens: Number(doc.totalTokens),
+        status: DOC_STATUS_LABELS[statusNum] || String(statusNum),
+        currentStage: STAGE_NAMES[stageNum] || String(stageNum),
+        anchoredAt: Number(doc.anchoredAt),
+        revoked: statusNum === 4,
+        superseded: statusNum === 3,
+        revokeReasonHash: String(doc.revokeReasonHash),
+        steps,
+      };
     } catch {
-      // ignore if steps empty
+      return { configured: true, reachable: false, exists: false };
     }
-
-    const statusNum = Number(doc.status);
-    const stageNum = Number(doc.currentStage);
-
-    return {
-      configured: true,
-      exists: true,
-      docIdHash: String(doc.docId),
-      orgIdHash: String(doc.orgId),
-      merkleRoot: String(doc.merkleRoot),
-      fileHash: String(doc.fileHash),
-      contentHash: String(doc.contentHash),
-      storageCommitment: String(doc.storageCommitment),
-      issuerKeyId: String(doc.issuerKeyId),
-      approverKeyId: String(doc.approverKeyId),
-      version: Number(doc.version),
-      totalChunks: Number(doc.totalChunks),
-      totalTokens: Number(doc.totalTokens),
-      status: DOC_STATUS_LABELS[statusNum] || String(statusNum),
-      currentStage: STAGE_NAMES[stageNum] || String(stageNum),
-      anchoredAt: Number(doc.anchoredAt),
-      revoked: statusNum === 4,
-      revokeReasonHash: String(doc.revokeReasonHash),
-      steps,
-    };
   }
 
   public async getRelayerStatus() {

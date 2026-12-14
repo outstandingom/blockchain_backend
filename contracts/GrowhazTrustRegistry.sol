@@ -49,7 +49,7 @@ contract GrowhazTrustRegistry {
     bytes32 private constant DOMAIN_VERSION_HASH = keccak256("2");
 
     bytes32 public constant REGISTER_KEY_TYPEHASH = keccak256(
-        "RegisterIssuerKey(bytes32 keyId,bytes32 orgId,address ecdsaSigner,bytes32 pqcPublicKeyHash,uint32 keyVersion,uint8 roleMask,uint64 expiresAt,uint256 nonce,uint256 deadline)"
+        "RegisterIssuerKey(bytes32 keyId,bytes32 orgId,address ecdsaSigner,bytes32 actorIdentityHash,bytes32 pqcPublicKeyHash,uint32 keyVersion,uint8 roleMask,uint64 expiresAt,uint256 nonce,uint256 deadline)"
     );
     bytes32 public constant REVOKE_KEY_TYPEHASH = keccak256(
         "RevokeIssuerKey(bytes32 keyId,bytes32 orgId,uint256 nonce,uint256 deadline)"
@@ -111,6 +111,7 @@ contract GrowhazTrustRegistry {
         bytes32 keyId;
         bytes32 orgId;
         address ecdsaSigner;
+        bytes32 actorIdentityHash;
         bytes32 pqcPublicKeyHash;
         uint32 keyVersion;
         uint8 roleMask;
@@ -247,6 +248,7 @@ contract GrowhazTrustRegistry {
         bytes32 indexed orgId,
         bytes32 indexed keyId,
         address indexed ecdsaSigner,
+        bytes32 actorIdentityHash,
         bytes32 pqcPublicKeyHash,
         uint32 keyVersion,
         uint8 roleMask,
@@ -509,6 +511,7 @@ contract GrowhazTrustRegistry {
         bytes32 _keyId,
         bytes32 _orgId,
         address _ecdsaSigner,
+        bytes32 _actorIdentityHash,
         bytes32 _pqcPublicKeyHash,
         uint32 _keyVersion,
         uint8 _roleMask,
@@ -525,6 +528,7 @@ contract GrowhazTrustRegistry {
             _keyId,
             _orgId,
             _ecdsaSigner,
+            _actorIdentityHash,
             _pqcPublicKeyHash,
             _keyVersion,
             _roleMask,
@@ -536,6 +540,7 @@ contract GrowhazTrustRegistry {
         bytes32 _keyId,
         bytes32 _orgId,
         address _ecdsaSigner,
+        bytes32 _actorIdentityHash,
         bytes32 _pqcPublicKeyHash,
         uint32 _keyVersion,
         uint8 _roleMask,
@@ -554,6 +559,7 @@ contract GrowhazTrustRegistry {
                 _keyId,
                 _orgId,
                 _ecdsaSigner,
+                _actorIdentityHash,
                 _pqcPublicKeyHash,
                 _keyVersion,
                 _roleMask,
@@ -569,6 +575,7 @@ contract GrowhazTrustRegistry {
             _keyId,
             _orgId,
             _ecdsaSigner,
+            _actorIdentityHash,
             _pqcPublicKeyHash,
             _keyVersion,
             _roleMask,
@@ -755,6 +762,14 @@ contract GrowhazTrustRegistry {
         require(_approverKeyId != doc.issuerKeyId, "Issuer cannot self-approve");
 
         IssuerKey storage key = _requireValidKey(_approverKeyId, doc.orgId, ROLE_APPROVER);
+        IssuerKey storage issuerKey = issuerKeys[doc.issuerKeyId];
+        require(key.ecdsaSigner != issuerKey.ecdsaSigner, "Same signer cannot self-approve");
+        require(
+            key.actorIdentityHash == bytes32(0) ||
+                issuerKey.actorIdentityHash == bytes32(0) ||
+                key.actorIdentityHash != issuerKey.actorIdentityHash,
+            "Same actor cannot self-approve"
+        );
         uint256 currentNonce = nonces[key.ecdsaSigner];
 
         bytes32 structHash = keccak256(
@@ -810,7 +825,10 @@ contract GrowhazTrustRegistry {
         require(block.timestamp <= _deadline, "Signature expired");
         DocumentRecord storage doc = documents[_docId];
         require(doc.exists, "Document not found");
-        require(doc.status != DocStatus.REVOKED, "Document already revoked");
+        require(
+            doc.status == DocStatus.ACTIVE || doc.status == DocStatus.PENDING_APPROVAL,
+            "Document in terminal state"
+        );
 
         IssuerKey storage key = _requireValidKey(_revokerKeyId, doc.orgId, ROLE_REVOKER);
         uint256 currentNonce = nonces[key.ecdsaSigner];
@@ -929,10 +947,44 @@ contract GrowhazTrustRegistry {
         uint256 _leafIndex
     ) external view returns (bool) {
         DocumentRecord storage doc = documents[_docId];
-        if (!doc.exists || doc.status == DocStatus.REVOKED || doc.merkleRoot == bytes32(0)) {
+        if (
+            !doc.exists ||
+            doc.status != DocStatus.ACTIVE ||
+            doc.merkleRoot == bytes32(0) ||
+            _leafHash == bytes32(0) ||
+            doc.totalChunks == 0 ||
+            _leafIndex >= doc.totalChunks ||
+            _proof.length > 32 ||
+            _proof.length != _expectedTreeDepth(doc.totalChunks)
+        ) {
             return false;
         }
         return computeMerkleRoot(_leafHash, _proof, _leafIndex) == doc.merkleRoot;
+    }
+
+    function verifyHistoricalMerkleProof(
+        bytes32 _docId,
+        bytes32 _leafHash,
+        bytes32[] calldata _proof,
+        uint256 _leafIndex
+    ) external view returns (bool rootMatched, DocStatus status, bytes32 supersededBy) {
+        DocumentRecord storage doc = documents[_docId];
+        if (
+            !doc.exists ||
+            doc.merkleRoot == bytes32(0) ||
+            _leafHash == bytes32(0) ||
+            doc.totalChunks == 0 ||
+            _leafIndex >= doc.totalChunks ||
+            _proof.length > 32 ||
+            _proof.length != _expectedTreeDepth(doc.totalChunks)
+        ) {
+            return (false, doc.status, doc.supersededByDocId);
+        }
+        return (
+            computeMerkleRoot(_leafHash, _proof, _leafIndex) == doc.merkleRoot,
+            doc.status,
+            doc.supersededByDocId
+        );
     }
 
     function getOrganization(bytes32 _orgId)
@@ -1029,6 +1081,7 @@ contract GrowhazTrustRegistry {
         bytes32 _keyId,
         bytes32 _orgId,
         address _ecdsaSigner,
+        bytes32 _actorIdentityHash,
         bytes32 _pqcPublicKeyHash,
         uint32 _keyVersion,
         uint8 _roleMask,
@@ -1036,6 +1089,7 @@ contract GrowhazTrustRegistry {
     ) private {
         require(_keyId != bytes32(0), "keyId required");
         require(_ecdsaSigner != address(0), "ecdsaSigner required");
+        require(_actorIdentityHash != bytes32(0), "actorIdentityHash required");
         require(_roleMask != 0, "roleMask required");
         require(!issuerKeys[_keyId].exists, "keyId already exists");
         if (_expiresAt != 0) {
@@ -1046,6 +1100,7 @@ contract GrowhazTrustRegistry {
             keyId: _keyId,
             orgId: _orgId,
             ecdsaSigner: _ecdsaSigner,
+            actorIdentityHash: _actorIdentityHash,
             pqcPublicKeyHash: _pqcPublicKeyHash,
             keyVersion: _keyVersion == 0 ? 1 : _keyVersion,
             roleMask: _roleMask,
@@ -1060,11 +1115,21 @@ contract GrowhazTrustRegistry {
             _orgId,
             _keyId,
             _ecdsaSigner,
+            _actorIdentityHash,
             _pqcPublicKeyHash,
             issuerKeys[_keyId].keyVersion,
             _roleMask,
             _expiresAt
         );
+    }
+
+    function _expectedTreeDepth(uint256 totalChunks) private pure returns (uint256 depth) {
+        if (totalChunks <= 1) return 0;
+        uint256 n = totalChunks - 1;
+        while (n > 0) {
+            depth++;
+            n >>= 1;
+        }
     }
 
     function _requireValidKey(

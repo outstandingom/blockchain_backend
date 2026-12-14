@@ -37,6 +37,13 @@ export interface AuthenticatedRequest extends Request {
   callerOrg?: OrganizationRow;
   callerUserId?: string;
   isTrustedBridge?: boolean;
+  callerScopes?: string[];
+}
+
+export function hasScope(req: AuthenticatedRequest, requiredScope: string): boolean {
+  if (req.isTrustedBridge) return true;
+  if (!req.callerScopes || req.callerScopes.length === 0) return true; // user JWT checked via org membership
+  return req.callerScopes.includes("*") || req.callerScopes.includes(requiredScope);
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -100,6 +107,41 @@ export async function requireOrgOrBridgeAuth(
 
     if (apiKeyHeader) {
       const keyHash = sha256Text(apiKeyHeader);
+
+      // First check scoped API keys (`trust_api_keys`), then legacy single org key
+      const { data: scopedKey } = await admin
+        .from("trust_api_keys")
+        .select("org_id, scopes, status, expires_at")
+        .eq("key_hash", keyHash)
+        .maybeSingle();
+
+      if (scopedKey) {
+        if (scopedKey.status !== "active") {
+          res.status(401).json({ error: "API key has been revoked" });
+          return;
+        }
+        if (scopedKey.expires_at && new Date(scopedKey.expires_at).getTime() <= Date.now()) {
+          res.status(401).json({ error: "API key has expired" });
+          return;
+        }
+        const { data: orgRow } = await admin
+          .from("trust_organizations")
+          .select("*")
+          .eq("id", scopedKey.org_id)
+          .maybeSingle();
+        if (!orgRow || orgRow.status !== "verified") {
+          res.status(403).json({
+            error: `Organization status is '${orgRow?.status || "unknown"}' and not verified`,
+          });
+          return;
+        }
+        req.callerOrg = orgRow as OrganizationRow;
+        req.callerUserId = orgRow.user_id;
+        req.callerScopes = Array.isArray(scopedKey.scopes) ? scopedKey.scopes : ["verify"];
+        next();
+        return;
+      }
+
       const { data: orgByKey } = await admin
         .from("trust_organizations")
         .select("*")
@@ -118,6 +160,8 @@ export async function requireOrgOrBridgeAuth(
       }
       req.callerOrg = orgByKey as OrganizationRow;
       req.callerUserId = orgByKey.user_id;
+      // Default org key is scoped to standard issuance/process/verify (never unilateral approve/key-admin)
+      req.callerScopes = ["issue", "process", "verify", "stats"];
       next();
       return;
     }

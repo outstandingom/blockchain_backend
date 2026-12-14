@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { buildChunkedMerkleTree, getMerkleProof, verifyMerkleProofLocal } from "./services/merkle";
-import { deriveOrgSigner } from "./services/signer";
+import {
+  createIndependentIssuerKey,
+  ROLE_ISSUER,
+  signPayloadMlDsa65,
+  verifyIssuerMlDsa65Signature,
+} from "./services/signer";
+import {
+  decryptDocumentHybridPqc,
+  encryptDocumentHybridPqc,
+  generateMlKem768Keypair,
+  unwrapPrivateKey,
+  wrapPrivateKey,
+} from "./services/pqc";
 import { generateQrDataUrl, generateQrPngBuffer, generateTrackingId } from "./services/qr";
 import { createApp } from "./server";
 
@@ -24,10 +36,50 @@ async function run() {
   }
   assert.equal(verifyMerkleProofLocal("0x" + "00".repeat(32), getMerkleProof(tree, 0), 0, tree.merkleRoot), false);
 
-  // 3. Test org-isolated key derivation
-  const s1 = deriveOrgSigner("org-abc", "issuer", 1);
-  const s2 = deriveOrgSigner("org-xyz", "issuer", 1);
-  assert.notEqual(s1.wallet.address, s2.wallet.address);
+  // 3. Test independent per-issuer keys, KMS key wrapping, ML-DSA-65, and ML-KEM-768 hybrid encryption
+  process.env.KMS_ENCRYPTION_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const k1 = await createIndependentIssuerKey({
+    orgId: "org-abc",
+    userId: "user-1",
+    roleMask: ROLE_ISSUER,
+    persistToDb: false,
+  });
+  const k2 = await createIndependentIssuerKey({
+    orgId: "org-xyz",
+    userId: "user-2",
+    roleMask: ROLE_ISSUER,
+    persistToDb: false,
+  });
+  assert.notEqual(k1.wallet.address, k2.wallet.address);
+  assert.notEqual(k1.mlDsaPublicKeyB64, k2.mlDsaPublicKeyB64);
+
+  const sampleMsg = "growhaz-v2-test-payload";
+  const sig = await signPayloadMlDsa65(sampleMsg, k1);
+  assert.equal(
+    await verifyIssuerMlDsa65Signature({
+      canonicalMessage: sampleMsg,
+      signatureB64: sig.signatureB64,
+      keyIdLabel: k1.keyIdLabel,
+    }),
+    true
+  );
+  assert.equal(
+    await verifyIssuerMlDsa65Signature({
+      canonicalMessage: sampleMsg,
+      signatureB64: sig.signatureB64,
+      keyIdLabel: k2.keyIdLabel,
+    }),
+    false
+  );
+
+  const wrapped = wrapPrivateKey("0x" + "ab".repeat(32), "smoke-test-aad");
+  assert.equal(unwrapPrivateKey(wrapped, "smoke-test-aad"), "0x" + "ab".repeat(32));
+
+  const kemPair = await generateMlKem768Keypair();
+  const plaintext = Buffer.from("Confidential GrowHaz Certificate Payload", "utf8");
+  const encrypted = await encryptDocumentHybridPqc(plaintext, kemPair.publicKeyB64);
+  const decrypted = await decryptDocumentHybridPqc(encrypted, kemPair.secretKeyB64);
+  assert.equal(decrypted.toString("utf8"), plaintext.toString("utf8"));
 
   // 4. Test Express HTTP routes in memory
   const app = createApp();
