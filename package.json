@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "contracts:compile": "hardhat compile",
     "contracts:deploy:arbitrum": "hardhat run scripts/deploy.ts --network arbitrumOne",
+    "contracts:deploy:all:arbitrum": "hardhat run scripts/deploy-all.ts --network arbitrumOne",
     "contracts:deploy:sepolia": "hardhat run scripts/deploy.ts --network arbitrumSepolia",
     "test": "node dist/smoke.test.js"
   },
