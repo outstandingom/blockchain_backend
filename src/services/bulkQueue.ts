@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { StorageTier, tierPriceCoins } from "../config";
 import { uploadToArDrive } from "./ardrive";
+import { buildChunkedMerkleTree, getMerkleProof } from "./merkle";
 import { buildVerifyUrl, generateQrDataUrl, generateTrackingId, sha256Text } from "./qr";
 import { relayerService } from "./relayer";
 import { getSupabaseAdmin, OrganizationRow, refundCoins, spendCoins } from "./supabase";
@@ -129,7 +130,9 @@ async function processBulkBatch(
 
       const fileHash = item.fileHash?.trim() || sha256Text(canonicalPayload);
       const contentHash = sha256Text(canonicalPayload);
-      const merkleRoot = sha256Text(`${fileHash}:${contentHash}:${trackingId}`);
+      const tree = buildChunkedMerkleTree(canonicalPayload, 512);
+      const merkleRoot = tree.merkleRoot.replace(/^0x/i, "");
+      const sampleProof = tree.leaves.length > 0 ? getMerkleProof(tree, 0) : [];
 
       let arweaveUrl: string | null = null;
       let arweaveId: string | null = null;
@@ -147,10 +150,12 @@ async function processBulkBatch(
       const chainRes = await relayerService.anchorDocumentOnChain({
         docId: trackingId,
         orgId: org.id,
-        merkleRoot,
+        merkleRoot: tree.merkleRoot,
         fileHash,
         contentHash,
         storageRef: arweaveId || "",
+        totalChunks: tree.totalChunks,
+        totalTokens: tree.totalTokens,
         docType: item.documentType || "Certificate",
       });
 
@@ -177,6 +182,12 @@ async function processBulkBatch(
             completed_by: item.completedBy || item.issuedBy || org.org_name,
             storage_tier: state.storageTier,
             verify_url: verifyUrl,
+            totalChunks: tree.totalChunks,
+            totalTokens: tree.totalTokens,
+            sampleLeaf0: tree.leaves[0] || null,
+            sampleProof0: sampleProof,
+            keyId: chainRes.keyId || null,
+            pqcSignatureHash: chainRes.pqcSignatureHash || null,
             ...(item.metadata || {}),
           },
           status: "authentic",

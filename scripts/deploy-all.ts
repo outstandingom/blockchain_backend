@@ -24,7 +24,8 @@ async function main() {
   }
 
   console.log("==================================================");
-  const trustRegistry = await deployOne("GrowhazTrustRegistry");
+  const initialOwner = process.env.INITIAL_OWNER_ADDRESS || deployer.address;
+  const trustRegistry = await deployOne("GrowhazTrustRegistry", [initialOwner]);
   const provenanceRegistry = await deployOne("ProvenanceRegistry");
   const timelineLogger = await deployOne("TimelineLogger");
   const authRegistry = await deployOne("AuthorizationRegistry");

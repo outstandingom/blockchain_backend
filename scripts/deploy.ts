@@ -19,8 +19,9 @@ async function main() {
     );
   }
 
+  const initialOwner = process.env.INITIAL_OWNER_ADDRESS || deployer.address;
   const Factory = await ethers.getContractFactory("GrowhazTrustRegistry");
-  const contract = await Factory.deploy();
+  const contract = await Factory.deploy(initialOwner);
   await contract.waitForDeployment();
 
   const address = await contract.getAddress();

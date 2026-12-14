@@ -4,6 +4,11 @@ import { config, PRICING_INR, StorageTier, tierPriceCoins, withGst } from "../co
 import { uploadToArDrive } from "../services/ardrive";
 import { BulkCertificateInput, getBulkBatch, startBulkBatch } from "../services/bulkQueue";
 import {
+  buildChunkedMerkleTree,
+  getMerkleProof,
+  verifyMerkleProofLocal,
+} from "../services/merkle";
+import {
   buildVerifyUrl,
   generateQrDataUrl,
   generateQrPngBuffer,
@@ -13,6 +18,7 @@ import {
   sha256Text,
 } from "../services/qr";
 import { relayerService } from "../services/relayer";
+import { checkArweaveAvailability } from "../services/storageMonitor";
 import {
   AuthenticatedRequest,
   generateApiKey,
@@ -80,15 +86,18 @@ async function findDocumentByIdentifier(identifier: string) {
     if (data) return data;
   }
 
-  for (const column of ["tracking_id", "file_hash", "merkle_root"] as const) {
-    const { data } = await admin
-      .from("verified_documents")
-      .select("*")
-      .eq(column, clean)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (data) return data;
+  const cleanBare = clean.replace(/^0x/i, "");
+  for (const candidate of Array.from(new Set([clean, cleanBare, `0x${cleanBare}`]))) {
+    for (const column of ["tracking_id", "file_hash", "merkle_root"] as const) {
+      const { data } = await admin
+        .from("verified_documents")
+        .select("*")
+        .eq(column, candidate)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (data) return data;
+    }
   }
 
   return null;
@@ -371,9 +380,15 @@ router.post(
         ? sha256Buffer(fileBuf)
         : providedFileHash || sha256Text(canonicalMeta);
       const contentHash = sha256Text(canonicalMeta);
-      const merkleRoot =
-        String(req.body?.merkleRoot || "").trim() ||
-        sha256Text(`${fileHash}:${contentHash}:${trackingId}`);
+      const tree = buildChunkedMerkleTree(fileBuf || canonicalMeta, 1024);
+      const explicitRoot = String(req.body?.merkleRoot || "").trim();
+      const merkleRootHex = explicitRoot || tree.merkleRoot;
+      const merkleRootDb = merkleRootHex.replace(/^0x/i, "");
+      const sampleProof = tree.leaves.length > 0 ? getMerkleProof(tree, 0) : [];
+      const previousDocId = String(req.body?.previousDocId || "").trim() || undefined;
+      const externalSignature = String(req.body?.signature || "").trim() || undefined;
+      const externalKeyLabel = String(req.body?.keyId || "").trim() || undefined;
+      const externalPqcSigHex = String(req.body?.pqcSignatureHex || "").trim() || undefined;
 
       let arweaveId: string | null = null;
       let arweaveUrl: string | null = null;
@@ -396,11 +411,17 @@ router.post(
       const chainRes = await relayerService.anchorDocumentOnChain({
         docId: trackingId,
         orgId: org.id,
-        merkleRoot,
+        merkleRoot: merkleRootHex,
         fileHash,
         contentHash,
         storageRef: arweaveId || "",
+        totalChunks: tree.totalChunks,
+        totalTokens: tree.totalTokens,
         docType: documentType,
+        previousDocId,
+        externalSignature,
+        externalKeyLabel,
+        externalPqcSigHex,
       });
 
       const verifyUrl = buildVerifyUrl(trackingId);
@@ -415,7 +436,7 @@ router.post(
           document_type: documentType,
           file_hash: fileHash,
           content_hash: contentHash,
-          merkle_root: merkleRoot,
+          merkle_root: merkleRootDb,
           storage_path: arweaveId || `certificate/${trackingId}`,
           ipfs_cid: arweaveId,
           ipfs_url: arweaveUrl,
@@ -426,6 +447,14 @@ router.post(
             completed_by: completedBy,
             storage_tier: storageTier,
             verify_url: verifyUrl,
+            totalChunks: tree.totalChunks,
+            totalTokens: tree.totalTokens,
+            sampleLeaf0: tree.leaves[0] || null,
+            sampleProof0: sampleProof,
+            keyId: chainRes.keyId || null,
+            signerAddress: chainRes.signerAddress || null,
+            pqcSignatureHash: chainRes.pqcSignatureHash || null,
+            previousDocId: previousDocId || null,
             ardrive_error: ardriveError || null,
           },
           status: "authentic",
@@ -484,7 +513,11 @@ router.post(
         qrPngEndpoint: `/api/v1/certificates/${encodeURIComponent(trackingId)}/qr`,
         fileHash,
         contentHash,
-        merkleRoot,
+        merkleRoot: merkleRootDb,
+        totalChunks: tree.totalChunks,
+        totalTokens: tree.totalTokens,
+        sampleLeaf0: tree.leaves[0] || null,
+        sampleProof0: sampleProof,
         arweaveId,
         arweaveUrl,
         ardriveError,
@@ -651,11 +684,15 @@ router.post(
 
       const chainRes = await relayerService.recordProcessStepOnChain({
         docId: doc.tracking_id || doc.id,
+        orgId: doc.org_id || org.id,
         stage,
         actorName,
         actorRole,
         evidenceHash,
         notes,
+        externalSignature: String(req.body?.signature || "").trim() || undefined,
+        externalKeyLabel: String(req.body?.keyId || "").trim() || undefined,
+        externalPqcSigHex: String(req.body?.pqcSignatureHex || "").trim() || undefined,
       });
 
       const stepNote = [
@@ -732,7 +769,12 @@ router.post(
 
       const chainRes = await relayerService.revokeDocumentOnChain(
         doc.tracking_id || doc.id,
-        reason
+        reason,
+        doc.org_id || org.id,
+        String(req.body?.signature || "").trim() || undefined,
+        String(req.body?.keyId || "").trim() || undefined,
+        undefined,
+        String(req.body?.pqcSignatureHex || "").trim() || undefined
       );
 
       await admin
@@ -768,6 +810,154 @@ router.post(
     }
   }
 );
+
+// 8b. Approve Pending Document (2-Party Approval Workflow)
+router.post(
+  "/api/v1/certificates/:trackingId/approve",
+  requireOrgOrBridgeAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const org = req.callerOrg;
+    if (!org) {
+      res.status(403).json({ error: "Verified organization required" });
+      return;
+    }
+    const identifier = String(req.params.trackingId || "").trim();
+    try {
+      const admin = getSupabaseAdmin();
+      const doc = await findDocumentByIdentifier(identifier);
+      if (!doc) {
+        res.status(404).json({ error: "Document not found" });
+        return;
+      }
+      if (doc.org_id && doc.org_id !== org.id && !req.isTrustedBridge) {
+        res.status(403).json({ error: "Document belongs to another organization" });
+        return;
+      }
+
+      const chainRes = await relayerService.approveDocumentOnChain({
+        docId: doc.tracking_id || doc.id,
+        orgId: doc.org_id || org.id,
+        externalSignature: String(req.body?.signature || "").trim() || undefined,
+        externalKeyLabel: String(req.body?.keyId || "").trim() || undefined,
+        externalPqcSigHex: String(req.body?.pqcSignatureHex || "").trim() || undefined,
+      });
+
+      await admin
+        .from("verified_documents")
+        .update({ status: "authentic", anchor_status: "anchored", last_updated: new Date().toISOString() })
+        .eq("id", doc.id);
+
+      res.json({ success: true, documentId: doc.id, blockchain: chainRes });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to approve document",
+      });
+    }
+  }
+);
+
+// 8c. Organization Issuer Key Lifecycle (Register / Rotate / Revoke Scoped Keys)
+router.post(
+  "/api/v1/org/issuer-keys",
+  requireOrgOrBridgeAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const org = req.callerOrg;
+    if (!org) {
+      res.status(403).json({ error: "Verified organization required" });
+      return;
+    }
+    const keyLabel = String(req.body?.keyLabel || "").trim();
+    const ecdsaSigner = String(req.body?.ecdsaSigner || "").trim();
+    if (!keyLabel || !ecdsaSigner) {
+      res.status(400).json({ error: "keyLabel and ecdsaSigner are required" });
+      return;
+    }
+    try {
+      const chainRes = await relayerService.registerIssuerKeyOnChain({
+        orgId: org.id,
+        keyLabel,
+        ecdsaSigner,
+        pqcPublicKeyHash: String(req.body?.pqcPublicKeyHash || "").trim() || undefined,
+        keyVersion: Number(req.body?.keyVersion || 1),
+        roleMask: Number(req.body?.roleMask || 14),
+        expiresAt: Number(req.body?.expiresAt || 0),
+        orgAdminSignature: String(req.body?.orgAdminSignature || "").trim() || undefined,
+      });
+      res.status(201).json({ success: true, keyLabel, ecdsaSigner, blockchain: chainRes });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to register issuer key",
+      });
+    }
+  }
+);
+
+router.post(
+  "/api/v1/org/issuer-keys/:keyLabel/revoke",
+  requireOrgOrBridgeAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const org = req.callerOrg;
+    if (!org) {
+      res.status(403).json({ error: "Verified organization required" });
+      return;
+    }
+    const keyLabel = String(req.params.keyLabel || "").trim();
+    try {
+      const chainRes = await relayerService.revokeIssuerKeyOnChain({
+        orgId: org.id,
+        keyLabel,
+        orgAdminSignature: String(req.body?.orgAdminSignature || "").trim() || undefined,
+      });
+      res.json({ success: true, keyLabel, revoked: true, blockchain: chainRes });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to revoke issuer key",
+      });
+    }
+  }
+);
+
+// 8d. Merkle Chunk Proof Verification & Arweave Storage Availability Monitor
+router.post("/api/v1/verify/merkle-proof", async (req: Request, res: Response) => {
+  try {
+    const trackingId = String(req.body?.trackingId || "").trim();
+    const leafHash = String(req.body?.leafHash || "").trim();
+    const proof = Array.isArray(req.body?.proof) ? req.body.proof.map(String) : [];
+    const leafIndex = Number(req.body?.leafIndex ?? 0);
+    if (!trackingId || !leafHash) {
+      res.status(400).json({ error: "trackingId and leafHash are required" });
+      return;
+    }
+
+    const doc = await findDocumentByIdentifier(trackingId);
+    const localValid = doc?.merkle_root
+      ? verifyMerkleProofLocal(leafHash, proof, leafIndex, doc.merkle_root)
+      : false;
+    const onchain = await relayerService.verifyMerkleProofOnChain({
+      docId: doc?.tracking_id || trackingId,
+      leafHash,
+      proof,
+      leafIndex,
+    });
+
+    res.json({
+      success: true,
+      trackingId,
+      localValid,
+      onchainConfigured: onchain.configured,
+      onchainValid: onchain.valid,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : "Merkle proof verification failed",
+    });
+  }
+});
+
+router.get("/api/v1/storage/check/:arweaveId", async (req: Request, res: Response) => {
+  const result = await checkArweaveAvailability(String(req.params.arweaveId || ""));
+  res.status(result.available ? 200 : 404).json({ success: result.available, ...result });
+});
 
 // 9. Public Verification & On-Chain Cross-Check
 router.get("/api/v1/verify/:identifier", async (req: Request, res: Response) => {

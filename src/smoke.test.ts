@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import { buildChunkedMerkleTree, getMerkleProof, verifyMerkleProofLocal } from "./services/merkle";
+import { deriveOrgSigner } from "./services/signer";
 import { generateQrDataUrl, generateQrPngBuffer, generateTrackingId } from "./services/qr";
 import { createApp } from "./server";
 
@@ -12,7 +14,22 @@ async function run() {
   const pngBuf = await generateQrPngBuffer(id);
   assert.ok(pngBuf.length > 100);
 
-  // 2. Test Express HTTP routes in memory
+  // 2. Test chunked SHA-256 Merkle tree & leaf proofs
+  const payload = "GrowHaz V2 Merkle Test Payload ".repeat(120);
+  const tree = buildChunkedMerkleTree(payload, 512);
+  assert.ok(tree.totalChunks >= 5);
+  for (let i = 0; i < tree.leaves.length; i++) {
+    const proof = getMerkleProof(tree, i);
+    assert.equal(verifyMerkleProofLocal(tree.leaves[i], proof, i, tree.merkleRoot), true);
+  }
+  assert.equal(verifyMerkleProofLocal("0x" + "00".repeat(32), getMerkleProof(tree, 0), 0, tree.merkleRoot), false);
+
+  // 3. Test org-isolated key derivation
+  const s1 = deriveOrgSigner("org-abc", "issuer", 1);
+  const s2 = deriveOrgSigner("org-xyz", "issuer", 1);
+  assert.notEqual(s1.wallet.address, s2.wallet.address);
+
+  // 4. Test Express HTTP routes in memory
   const app = createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
