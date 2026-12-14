@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.swp
+*.swo
+cache/
+artifacts/
+typechain/
+typechain-types/
+coverage/
+__pycache__/
+*.log

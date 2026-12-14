@@ -1,0 +1,23 @@
+name: Render 5-Minute Keep-Alive Ping
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    name: Keep Render Relayer Awake
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /api/health
+        env:
+          TARGET_URL: ${{ vars.RENDER_BACKEND_URL || 'https://growhaz-blockchain-backend.onrender.com' }}
+        run: |
+          echo "=== Keep-Alive Ping at $(date -u) ==="
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 25 "${TARGET_URL%/}/api/health" || echo "FAILED")
+          echo "Render Health HTTP Status: $STATUS"
+          if [ "$STATUS" != "200" ]; then
+            echo "Fallback root ping..."
+            curl -s -o /dev/null -w "%{http_code}" --max-time 25 "${TARGET_URL%/}/" || true
+          fi

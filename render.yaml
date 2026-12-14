@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: growhaz-blockchain-backend
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CHAIN_NETWORK
+        value: arbitrumOne
+      - key: CHAIN_EXPLORER_URL
+        value: https://arbiscan.io
+      - key: FRONTEND_BASE_URL
+        value: https://growhaz.com
+      - key: ALLOWED_ORIGINS
+        value: https://growhaz.com,https://www.growhaz.com,http://localhost:8080
+      - key: ARDRIVE_UPLOAD_URL
+        value: https://upload.ardrive.io/v1/tx
+      - key: ARWEAVE_GATEWAY_URL
+        value: https://arweave.net
+      - key: SUPABASE_URL
+        value: https://hkigsjwppfbtkuqhaxsp.supabase.co
+      - key: QUICKNODE_RPC_URL
+        sync: false
+      - key: RELAYER_PRIVATE_KEY
+        sync: false
+      - key: TRUST_REGISTRY_ADDRESS
+        sync: false
+      - key: ARDRIVE_API_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: BACKEND_SHARED_SECRET
+        sync: false
